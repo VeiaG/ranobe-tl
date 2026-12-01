@@ -1,9 +1,16 @@
+import { createHash } from "node:crypto";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { generateText, Output } from "ai";
 import { z } from "zod";
 import {
     TERM_TYPES,
+    batchParams,
     createModel,
+    messageText,
+    messageUsage,
+    stopProblem,
+    type BatchResult,
+    type Usage,
     describeTimeline,
     genderTimeline,
     looseKey,
@@ -17,10 +24,11 @@ import {
     type TermType,
 } from "@ranobe-tl/core";
 import type { DB } from "@/db";
-import { chapter, ignoredTerm, novel, termAdvice, termCandidate, termGender, usageRecord, type TermAdvice } from "@/db/schema";
+import { batchJob, chapter, ignoredTerm, novel, termAdvice, termCandidate, termGender, usageRecord, type TermAdvice } from "@/db/schema";
 import { decrypt } from "@/lib/crypto";
+import { logEvent } from "@/server/activity";
 import { PgGlossaryStore } from "@/server/glossary-store";
-import { batchSetup } from "./submit";
+import { batchSetup, createBatch, parseCustomId, type BatchRequest } from "./submit";
 
 type CandidateRow = typeof termCandidate.$inferSelect;
 
@@ -288,16 +296,19 @@ const AdviceSchema = z.object({
     reason: z.string().describe("one or two sentences: why this choice"),
 });
 
-/** Asks the novel's model which entry to keep for a conflicting term; the answer is kept until the term is merged. */
-export async function adviseGroup(db: DB, novelId: number, key: string): Promise<TermAdvice> {
-    const [n] = await db.select().from(novel).where(eq(novel.id, novelId));
-    if (!n) throw new Error("Novel not found");
-    const group = (await candidateGroups(db, novelId)).find((g) => g.key === key);
-    if (!group) throw new Error("Nothing left to merge for this term");
-    const { key: apiKey, config, model } = await batchSetup(db, n);
-    const setup = createModel(config, decrypt(apiKey.encryptedKey));
-    const snippets = await groupSnippets(db, novelId, key);
+/** The same schema for a batch request (structured outputs take plain JSON Schema). */
+const ADVICE_JSON_SCHEMA = (() => {
+    const { $schema: _, ...schema } = z.toJSONSchema(AdviceSchema) as Record<string, unknown>;
+    return schema;
+})();
 
+/** Advice needs a short answer; the room is for the model's thinking. */
+const ADVICE_MAX_TOKENS = 16000;
+
+type NovelConfig = Awaited<ReturnType<typeof batchSetup>>["config"];
+
+/** The system prompt and the question about one conflicting term, for a request on its own or in a batch. */
+function advicePrompt(config: NovelConfig, group: CandidateGroup, snippets: Snippet[]): { system: string; prompt: string } {
     const system = `You keep the glossary of a ${config.sourceLanguage} → ${config.targetLanguage} translation of a web novel consistent.
 ${config.novel.title ? `Novel: ${config.novel.title}\n` : ""}${config.novel.synopsis ? `Synopsis: ${config.novel.synopsis}\n` : ""}
 Several chapters proposed different entries for one term. Choose the one entry the whole translation will use.
@@ -318,9 +329,30 @@ Several chapters proposed different entries for one term. Choose the one entry t
     ]
         .filter((l) => l !== "")
         .join("\n");
-    const prompt = wellFormed(lines);
+    return { system: wellFormed(system), prompt: wellFormed(lines) };
+}
 
-    const record = (usage: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number } | undefined, ok: boolean) =>
+/** A gender only for a person; kept until the term is merged or dismissed. */
+async function saveAdvice(db: DB, novelId: number, key: string, output: z.infer<typeof AdviceSchema>): Promise<TermAdvice> {
+    const advice = { ...output, gender: output.type === "person" ? output.gender : "unknown" };
+    await db
+        .insert(termAdvice)
+        .values({ novelId, groupKey: key, advice })
+        .onConflictDoUpdate({ target: [termAdvice.novelId, termAdvice.groupKey], set: { advice, createdAt: new Date() } });
+    return advice;
+}
+
+/** Asks the novel's model which entry to keep for a conflicting term; the answer is kept until the term is merged. */
+export async function adviseGroup(db: DB, novelId: number, key: string): Promise<TermAdvice> {
+    const [n] = await db.select().from(novel).where(eq(novel.id, novelId));
+    if (!n) throw new Error("Novel not found");
+    const group = (await candidateGroups(db, novelId)).find((g) => g.key === key);
+    if (!group) throw new Error("Nothing left to merge for this term");
+    const { key: apiKey, config, model } = await batchSetup(db, n);
+    const setup = createModel(config, decrypt(apiKey.encryptedKey));
+    const { system, prompt } = advicePrompt(config, group, await groupSnippets(db, novelId, key));
+
+    const record =(usage: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number } | undefined, ok: boolean) =>
         db.insert(usageRecord).values({
             novelId,
             novelTitle: n.title,
@@ -332,19 +364,120 @@ Several chapters proposed different entries for one term. Choose the one entry t
             outputTokens: usage?.outputTokens ?? 0,
             ok,
         });
-    let advice: TermAdvice;
+    let output: z.infer<typeof AdviceSchema>;
     try {
-        const res = await generateText({ model: setup.model, system: wellFormed(system), prompt, providerOptions: setup.providerOptions, output: Output.object({ schema: AdviceSchema }) });
+        const res = await generateText({ model: setup.model, system, prompt, providerOptions: setup.providerOptions, output: Output.object({ schema: AdviceSchema }) });
         await record(res.usage, true);
-        advice = { ...res.output, gender: res.output.type === "person" ? res.output.gender : "unknown" };
+        output = res.output;
     } catch (error) {
         const usage = (error as { usage?: Parameters<typeof record>[0] }).usage;
         if (usage) await record(usage, false);
         throw error;
     }
-    await db
-        .insert(termAdvice)
-        .values({ novelId, groupKey: key, advice })
-        .onConflictDoUpdate({ target: [termAdvice.novelId, termAdvice.groupKey], set: { advice, createdAt: new Date() } });
-    return advice;
+    return saveAdvice(db, novelId, key, output);
+}
+
+/** The request id part of a group key: keys hold any character, request ids only [a-zA-Z0-9_-]. */
+export function adviceKeyHash(key: string): string {
+    return createHash("sha1").update(key).digest("hex").slice(0, 24);
+}
+
+/** One "Ask the model" request of a batch. */
+async function adviceRequest(db: DB, novelId: number, config: NovelConfig, model: string, group: CandidateGroup, attempt: number): Promise<BatchRequest> {
+    const { system, prompt } = advicePrompt(config, group, await groupSnippets(db, novelId, group.key));
+    return {
+        custom_id: `a-${adviceKeyHash(group.key)}-${attempt}`,
+        params: batchParams({ model, system, prompt, maxTokens: ADVICE_MAX_TOKENS, effort: config.effort, schema: ADVICE_JSON_SCHEMA }),
+    };
+}
+
+/**
+ * "Ask the model" about many terms as one batch. Each term is its own request, as when asked one by one:
+ * the model never sees the other terms, so nothing is lost by sending them together. Returns how many went out.
+ */
+export async function submitAdvice(db: DB, novelId: number, keys: string[]): Promise<number> {
+    const [n] = await db.select().from(novel).where(eq(novel.id, novelId));
+    if (!n) throw new Error("Novel not found");
+    const open = await db
+        .select({ id: batchJob.id })
+        .from(batchJob)
+        .where(and(eq(batchJob.novelId, novelId), eq(batchJob.kind, "advice"), inArray(batchJob.status, ["in_progress", "canceling", "applying"])))
+        .limit(1);
+    if (open.length) throw new Error("The model is already being asked about terms in a batch; wait for it to finish");
+    const { config, model } = await batchSetup(db, n);
+    const wanted = new Set(keys);
+    const groups = (await candidateGroups(db, novelId)).filter((g) => wanted.has(g.key));
+    if (!groups.length) throw new Error("Nothing left to ask about: these terms were merged meanwhile");
+    const requests: BatchRequest[] = [];
+    for (const g of groups) requests.push(await adviceRequest(db, novelId, config, model, g, 1));
+    await createBatch(db, n, "advice", requests, []);
+    await logEvent(db, novelId, "info", `the model is asked about ${requests.length} terms (batch)`);
+    return requests.length;
+}
+
+/**
+ * Keeps the advice that came back. A term merged or dismissed while the batch ran has no group any more and
+ * its answer is dropped; a reply that is not valid advice goes out again until the attempts run out.
+ */
+export async function applyAdvice(
+    db: DB,
+    novelId: number,
+    results: BatchResult[],
+    setup: Pick<Awaited<ReturnType<typeof batchSetup>>, "config" | "model">,
+    canceled: boolean,
+    recordUsage: (usage: Usage, ok: boolean, attempt: number) => Promise<void>
+): Promise<{ requests: BatchRequest[]; advised: number; failed: number; gone: number }> {
+    const groups = new Map((await candidateGroups(db, novelId)).map((g) => [adviceKeyHash(g.key), g]));
+    const retry: BatchRequest[] = [];
+    let advised = 0;
+    let failed = 0;
+    let gone = 0;
+    for (const r of results) {
+        const id = parseCustomId(r.custom_id);
+        if (id?.kind !== "advice") continue;
+        const group = groups.get(id.keyHash);
+        let problem: string;
+        if (r.result.type === "succeeded") {
+            const message = r.result.message;
+            const parsed = AdviceSchema.safeParse(parseJson(messageText(message)));
+            problem = stopProblem(message) ?? (parsed.success ? "" : "the reply is not valid advice");
+            await recordUsage(messageUsage(message), !problem && !!group, id.attempt);
+            if (!group) {
+                gone++;
+                continue;
+            }
+            if (!problem && parsed.success) {
+                await saveAdvice(db, novelId, group.key, parsed.data);
+                advised++;
+                continue;
+            }
+        } else {
+            if (!group) {
+                gone++;
+                continue;
+            }
+            problem =
+                r.result.type === "errored"
+                    ? `request failed: ${r.result.error.error.message}`
+                    : r.result.type === "expired"
+                      ? "the batch expired before this request ran"
+                      : "canceled";
+        }
+        if (canceled || r.result.type === "canceled") continue;
+        if (id.attempt < setup.config.maxAttempts) {
+            retry.push(await adviceRequest(db, novelId, setup.config, setup.model, group, id.attempt + 1));
+        } else {
+            failed++;
+            await logEvent(db, novelId, "warning", `asking the model about "${group.source}" failed: ${problem}`);
+        }
+    }
+    return { requests: retry, advised, failed, gone };
+}
+
+function parseJson(text: string): unknown {
+    try {
+        return JSON.parse(text);
+    } catch {
+        return undefined;
+    }
 }

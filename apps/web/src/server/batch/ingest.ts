@@ -21,8 +21,8 @@ import { BATCH_SUFFIX } from "@/server/pricing";
 import { PgGlossaryStore } from "@/server/glossary-store";
 import { enqueueBatchPoll, requestSync } from "@/server/queue";
 import { keepVersion } from "@/server/versions";
-import { autoResolve } from "./merge";
-import { EXTRACT_CHUNK, batchSetup, createBatch, extractRequest, logResult, parseCustomId, translateRequest, type BatchRequest } from "./submit";
+import { applyAdvice, autoResolve } from "./merge";
+import { BATCH_ACTIVITY, EXTRACT_CHUNK, batchSetup, createBatch, extractRequest, logResult, parseCustomId, translateRequest, type BatchRequest } from "./submit";
 
 type Novel = typeof novel.$inferSelect;
 type Job = typeof batchJob.$inferSelect;
@@ -63,10 +63,9 @@ export async function pollBatch(db: DB, batchJobId: number, notifier: BatchNotif
 
     if (batch.processing_status !== "ended") {
         const done = counts.succeeded + counts.errored + counts.canceled + counts.expired;
-        const what = job.kind === "extract" ? "Extracting terms" : "Translating";
         await db
             .update(novel)
-            .set({ statusMessage: `${what}: ${done} of ${job.requests} requests done${job.status === "canceling" ? " · canceling" : ""}` })
+            .set({ statusMessage: `${BATCH_ACTIVITY[job.kind]}: ${done} of ${job.requests} requests done${job.status === "canceling" ? " · canceling" : ""}` })
             .where(eq(novel.id, n.id));
         await enqueueBatchPoll(job.id, "worker");
         return;
@@ -89,7 +88,9 @@ export async function pollBatch(db: DB, batchJobId: number, notifier: BatchNotif
         retries =
             job.kind === "extract"
                 ? await applyExtraction(db, n, job, results, setup, canceled)
-                : await applyTranslation(db, n, job, results, setup.config, setup.model, notifier, canceled);
+                : job.kind === "advice"
+                  ? await applyAdviceBatch(db, n, job, results, setup, canceled)
+                  : await applyTranslation(db, n, job, results, setup.config, setup.model, notifier, canceled);
     } catch (error) {
         // applied in part: not applied again (that would count usage twice), the chapters still waiting are released
         await failJob(db, n, job, notifier, `applying the batch results failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -255,11 +256,12 @@ export async function finishIfIdle(db: DB, n: Novel, notifier: BatchNotifier, er
     await notifier.finished(n);
 }
 
-async function recordUsage(db: DB, n: Novel, job: Job, usage: Usage, ok: boolean, at: { chapter: number; chunk?: number; attempt: number }) {
+/** `chapter` is left out for requests about no chapter (advice on a term). */
+async function recordUsage(db: DB, n: Novel, job: Job, usage: Usage, ok: boolean, at: { chapter?: number; chunk?: number; attempt: number }) {
     await db.insert(usageRecord).values({
         novelId: n.id,
         novelTitle: n.title,
-        chapter: at.chapter,
+        chapter: at.chapter ?? null,
         chunk: at.chunk ?? null,
         attempt: at.attempt,
         keyId: job.keyId,
@@ -307,8 +309,9 @@ async function applyExtraction(
 
     for (const r of results) {
         const id = parseCustomId(r.custom_id);
-        const ch = id && chapters.get(id.chapterId);
-        if (!id || id.kind !== "extract" || !ch) continue;
+        if (id?.kind !== "extract") continue;
+        const ch = chapters.get(id.chapterId);
+        if (!ch) continue;
         let problem: string;
         await logResult(db, n.id, { chapter: ch.index, chunk: EXTRACT_CHUNK, attempt: id.attempt }, r.result.type === "succeeded" ? messageText(r.result.message) : resultError(r));
         if (r.result.type === "succeeded") {
@@ -365,6 +368,24 @@ async function applyExtraction(
         `terms extracted from ${extracted} chapters${failed ? ` (${failed} failed)` : ""}: ${merged.added} new terms added, ${merged.matched} matched the glossary${merged.conflicts ? `, ${merged.conflicts} wait in Candidates` : ""}`
     );
     return { requests: retry, chapterIds: retryIds };
+}
+
+async function applyAdviceBatch(
+    db: DB,
+    n: Novel,
+    job: Job,
+    results: BatchResult[],
+    setup: Awaited<ReturnType<typeof batchSetup>>,
+    canceled: boolean
+): Promise<{ requests: BatchRequest[]; chapterIds: number[] }> {
+    const res = await applyAdvice(db, n.id, results, setup, canceled, (usage, ok, attempt) => recordUsage(db, n, job, usage, ok, { attempt }));
+    await logEvent(
+        db,
+        n.id,
+        res.failed ? "warning" : "success",
+        `the model answered about ${res.advised} terms${res.failed ? `, ${res.failed} failed` : ""}${res.gone ? `, ${res.gone} were merged meanwhile` : ""}${res.requests.length ? `, ${res.requests.length} asked again` : ""}`
+    );
+    return { requests: res.requests, chapterIds: [] };
 }
 
 async function applyTranslation(

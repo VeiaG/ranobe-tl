@@ -7,7 +7,7 @@ import { TERM_TYPES } from "@ranobe-tl/core";
 import { db } from "@/db";
 import { batchJob, chapter, novel } from "@/db/schema";
 import { logEvent } from "@/server/activity";
-import { acceptGroup, adviseGroup, dismissGroup, groupSnippets } from "@/server/batch/merge";
+import { acceptGroup, adviseGroup, dismissGroup, groupSnippets, submitAdvice } from "@/server/batch/merge";
 import { batchSetup, submitExtraction, submitTranslation, type ExtractScope } from "@/server/batch/submit";
 import { requestSync } from "@/server/queue";
 import { scopeWhere, type RunScope } from "@/server/scope";
@@ -141,5 +141,15 @@ export async function adviseCandidate(novelId: number, key: string) {
     return action(async () => {
         await requireUser();
         return adviseGroup(db, novelId, key);
+    });
+}
+
+/** "Ask the model" about many terms as one batch; the answers show up on the page when it ends. */
+export async function adviseCandidatesInBatch(novelId: number, keys: string[]) {
+    return action(async () => {
+        await requireUser();
+        const count = await submitAdvice(db, novelId, keys);
+        refresh(novelId);
+        return { ok: true as const, message: `The model is asked about ${count} terms in a batch; the answers appear here when it ends` };
     });
 }

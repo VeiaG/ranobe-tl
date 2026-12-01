@@ -419,7 +419,8 @@ export const termAdvice = pgTable(
     (t) => [primaryKey({ columns: [t.novelId, t.groupKey] })]
 );
 
-export const BATCH_KINDS = ["extract", "translate"] as const;
+/** "advice": "Ask the model" about many candidate terms at once. */
+export const BATCH_KINDS = ["extract", "translate", "advice"] as const;
 export type BatchKind = (typeof BATCH_KINDS)[number];
 /**
  * "canceling": cancel was requested; the batch is still polled so the results that came back are kept.

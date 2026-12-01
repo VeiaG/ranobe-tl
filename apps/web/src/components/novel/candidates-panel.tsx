@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn, formatNumber } from "@/lib/utils";
-import { acceptCandidate, acceptCandidates, adviseCandidate, candidateSnippets, dismissCandidate } from "@/server/actions/batch";
+import { acceptCandidate, acceptCandidates, adviseCandidate, adviseCandidatesInBatch, candidateSnippets, dismissCandidate } from "@/server/actions/batch";
 import { affectedChapters, retranslate } from "@/server/actions/glossary";
 import type { CandidateGroup, Snippet } from "@/server/batch/merge";
 
@@ -20,6 +20,9 @@ type GenderChoice = "m" | "f" | "unknown" | "timeline";
 
 /** How many "Ask the model" requests run at once. */
 const ADVICE_PARALLEL = 3;
+
+/** From this many terms "Ask the model" goes out as one batch: half the price, and the tab can be closed. */
+const ADVICE_BATCH_FROM = 100;
 
 /** The entry a group would get with one click: the model's advice, else the glossary's or the most common translation. */
 function defaultChoice(g: CandidateGroup) {
@@ -45,7 +48,7 @@ function obviousLeader(g: CandidateGroup, lead: number) {
     return first;
 }
 
-export function CandidatesPanel({ novelId, groups }: { novelId: number; groups: CandidateGroup[] }) {
+export function CandidatesPanel({ novelId, groups, adviceBatch }: { novelId: number; groups: CandidateGroup[]; adviceBatch: boolean }) {
     const router = useRouter();
     const [query, setQuery] = useState("");
     const [done, setDone] = useState<Set<string>>(new Set());
@@ -60,8 +63,18 @@ export function CandidatesPanel({ novelId, groups }: { novelId: number; groups: 
     const withAdvice = visible.filter((g) => g.advice);
     const markDone = (key: string) => setDone((s) => new Set(s).add(key));
 
+    const inBatch = withoutAdvice.length >= ADVICE_BATCH_FROM;
     const askAll = () =>
         startBulk(async () => {
+            if (inBatch) {
+                const res = await adviseCandidatesInBatch(
+                    novelId,
+                    withoutAdvice.map((g) => g.key)
+                );
+                if (!res.ok) return void toast.error(res.error);
+                toast.success(res.message ?? "Sent");
+                return void router.refresh();
+            }
             const queue = [...withoutAdvice];
             let n = 0;
             let failed = 0;
@@ -136,11 +149,19 @@ export function CandidatesPanel({ novelId, groups }: { novelId: number; groups: 
                     <span className="mr-2 text-sm text-muted-foreground">
                         {formatNumber(visible.length)} {visible.length === 1 ? "term" : "terms"}
                         {progress && ` · asking ${progress}`}
+                        {adviceBatch && " · the model is being asked in a batch"}
                     </span>
-                    {withoutAdvice.length > 0 && (
-                        <Button variant="ghost" size="sm" disabled={bulk} onClick={askAll}>
+                    {withoutAdvice.length > 0 && !adviceBatch && (
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={bulk}
+                            onClick={askAll}
+                            title={inBatch ? "As one batch: half the price, the answers come within minutes to hours, the page can be closed" : undefined}
+                        >
                             {bulk ? <Loader2 className="animate-spin" /> : <Sparkles />}
                             Ask the model about {withAdvice.length ? `the other ${withoutAdvice.length}` : `all ${withoutAdvice.length}`}
+                            {inBatch && " (batch)"}
                         </Button>
                     )}
                     {withAdvice.length > 0 && (

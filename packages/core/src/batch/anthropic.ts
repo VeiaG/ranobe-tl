@@ -15,14 +15,28 @@ export function batchClient(apiKey: string, baseURL?: string | null): Anthropic 
     return new Anthropic({ apiKey, baseURL: baseURL ? baseURL.replace(/\/v1\/?$/, "") : undefined, maxRetries: 5 });
 }
 
-/** One request of a batch. The system prompt is marked for caching (best effort inside a batch). */
-export function batchParams(opts: { model: string; system: string; prompt: string; maxTokens: number; effort?: TranslationConfig["effort"] }): BatchParams {
+/**
+ * One request of a batch. The system prompt is marked for caching (best effort inside a batch).
+ * `schema`: the reply is JSON of this schema (structured outputs) instead of free text.
+ */
+export function batchParams(opts: {
+    model: string;
+    system: string;
+    prompt: string;
+    maxTokens: number;
+    effort?: TranslationConfig["effort"];
+    schema?: Record<string, unknown>;
+}): BatchParams {
+    const output = {
+        ...(opts.effort ? { effort: opts.effort } : {}),
+        ...(opts.schema ? { format: { type: "json_schema" as const, schema: opts.schema } } : {}),
+    };
     return {
         model: opts.model,
         max_tokens: opts.maxTokens,
         system: [{ type: "text", text: wellFormed(opts.system), cache_control: { type: "ephemeral" } }],
         messages: [{ role: "user", content: wellFormed(opts.prompt) }],
-        ...(opts.effort ? { output_config: { effort: opts.effort } } : {}),
+        ...(Object.keys(output).length ? { output_config: output } : {}),
     };
 }
 

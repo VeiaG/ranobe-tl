@@ -55,14 +55,28 @@ export async function batchSetup(db: DB, n: Novel) {
 /** Up to this many chapters picked by hand are translated right away rather than in a batch. */
 export const DIRECT_UP_TO = 10;
 
-/** Request ids carry what the result belongs to: "e-<chapter id>-<attempt>", "t-<chapter id>-<chunk>-<attempt>". */
-export function parseCustomId(id: string): { kind: "extract"; chapterId: number; attempt: number } | { kind: "translate"; chapterId: number; chunk: number; attempt: number } | undefined {
+/**
+ * Request ids carry what the result belongs to: "e-<chapter id>-<attempt>", "t-<chapter id>-<chunk>-<attempt>",
+ * "a-<hash of the term's group key>-<attempt>" (a key can hold any character, a request id cannot).
+ */
+export function parseCustomId(
+    id: string
+):
+    | { kind: "extract"; chapterId: number; attempt: number }
+    | { kind: "translate"; chapterId: number; chunk: number; attempt: number }
+    | { kind: "advice"; keyHash: string; attempt: number }
+    | undefined {
     const e = id.match(/^e-(\d+)-(\d+)$/);
     if (e) return { kind: "extract", chapterId: Number(e[1]), attempt: Number(e[2]) };
     const t = id.match(/^t-(\d+)-(\d+)-(\d+)$/);
     if (t) return { kind: "translate", chapterId: Number(t[1]), chunk: Number(t[2]), attempt: Number(t[3]) };
+    const a = id.match(/^a-([0-9a-f]+)-(\d+)$/);
+    if (a) return { kind: "advice", keyHash: a[1], attempt: Number(a[2]) };
     return undefined;
 }
+
+/** What the novel's status line says while a batch of this kind runs. */
+export const BATCH_ACTIVITY: Record<BatchKind, string> = { extract: "Extracting terms", translate: "Translating", advice: "Asking the model about terms" };
 
 /** Sends the requests as one batch and starts polling it. The novel shows as running while a batch is open. */
 export async function createBatch(db: DB, n: Novel, kind: BatchKind, requests: BatchRequest[], chapterIds: number[], role: Role = "web"): Promise<number> {
@@ -76,7 +90,7 @@ export async function createBatch(db: DB, n: Novel, kind: BatchKind, requests: B
         .returning({ id: batchJob.id });
     await db
         .update(novel)
-        .set({ status: "running", statusMessage: `${kind === "extract" ? "Extracting terms" : "Translating"}: batch of ${requests.length} requests sent`, stopRequested: false, failStreak: 0 })
+        .set({ status: "running", statusMessage: `${BATCH_ACTIVITY[kind]}: batch of ${requests.length} requests sent`, stopRequested: false, failStreak: 0 })
         .where(eq(novel.id, n.id));
     await logRequests(db, n.id, requests);
     await enqueueBatchPoll(job.id, role);
@@ -91,9 +105,10 @@ export const EXTRACT_CHUNK = -1;
  * when the result comes back. Like the chapter-by-chapter run, a chapter keeps the requests of its last run.
  */
 async function logRequests(db: DB, novelId: number, requests: BatchRequest[]) {
+    // advice belongs to no chapter and is not logged
     const ids = requests.flatMap((r) => {
         const id = parseCustomId(r.custom_id);
-        return id ? [id] : [];
+        return id && id.kind !== "advice" ? [id] : [];
     });
     if (!ids.length) return;
     const indexes = new Map(
@@ -101,8 +116,8 @@ async function logRequests(db: DB, novelId: number, requests: BatchRequest[]) {
     );
     const rows = requests.flatMap((r) => {
         const id = parseCustomId(r.custom_id);
-        const index = id && indexes.get(id.chapterId);
-        if (!id || index === undefined) return [];
+        const index = id && id.kind !== "advice" ? indexes.get(id.chapterId) : undefined;
+        if (!id || id.kind === "advice" || index === undefined) return [];
         const content = r.params.messages[0]?.content;
         return [{ novelId, chapter: index, chunk: id.kind === "extract" ? EXTRACT_CHUNK : id.chunk, attempt: id.attempt, prompt: typeof content === "string" ? content : "", output: "" }];
     });

@@ -24,6 +24,11 @@ const sent: { custom_id: string; params: Params }[] = [];
 function respond(customId: string, params: Params): string {
     const content = params.messages[0].content;
     const prompt = typeof content === "string" ? content : content.map((p) => p.text).join("");
+    // "Ask the model": the first attempt is not valid advice, the second is
+    if (customId.startsWith("a-")) {
+        if (customId.endsWith("-1")) return "Чжао Юнь, I think";
+        return JSON.stringify({ target: "Чжао Юнь", type: "person", gender: "m", note: "the hero", reason: "the common reading" });
+    }
     const source = prompt.match(/<source>\n([\s\S]*)\n<\/source>/)![1];
     if (customId.startsWith("e-")) {
         const terms = [{ source: "Saintess", target: "Свята", type: "rank", gender: "f", note: "a title" }];
@@ -198,6 +203,37 @@ test("batch: extraction merges what agrees and leaves conflicts", { skip: !enabl
     assert.equal(idle.status, "idle");
 });
 
+test("batch: the model is asked about many terms in one batch; a reply that is not advice goes out again", { skip: !enabled }, async () => {
+    const { submitAdvice, candidateGroups, adviceKeyHash } = await import("@/server/batch/merge");
+    const { pollBatch } = await import("@/server/batch/ingest");
+    sent.length = 0;
+    const [group] = await candidateGroups(db, novelId);
+    assert.equal(await submitAdvice(db, novelId, [group.key, "no such term"]), 1);
+    const job = await lastJob();
+    assert.equal(job.kind, "advice");
+    assert.deepEqual(job.chapterIds, []);
+    assert.equal(sent[0].custom_id, `a-${adviceKeyHash(group.key)}-1`);
+    const params = sent[0].params as Params & { output_config?: { format?: { type: string; schema: { required: string[] } } } };
+    assert.equal(params.output_config?.format?.type, "json_schema");
+    assert.deepEqual(params.output_config?.format?.schema.required, ["target", "type", "gender", "note", "reason"]);
+    assert.match(String(params.messages[0].content), /Term: Zhao Yun[\s\S]*Excerpts from the source:/);
+    await assert.rejects(submitAdvice(db, novelId, [group.key]), /already being asked/);
+
+    await pollBatch(db, job.id, silent);
+    const retry = await lastJob();
+    assert.notEqual(retry.id, job.id, "the reply that was not advice goes out again");
+    assert.equal(retry.kind, "advice");
+    assert.equal((await candidateGroups(db, novelId))[0].advice, null);
+
+    await pollBatch(db, retry.id, silent);
+    const [advised] = await candidateGroups(db, novelId);
+    assert.deepEqual(advised.advice, { target: "Чжао Юнь", type: "person", gender: "m", note: "the hero", reason: "the common reading" });
+    const usage = await db.select().from(schema.usageRecord).where(eq(schema.usageRecord.novelId, novelId));
+    assert.equal(usage.filter((u) => u.chapter === null).length, 2);
+    const [n] = await db.select().from(schema.novel).where(eq(schema.novel.id, novelId));
+    assert.equal(n.status, "idle");
+});
+
 test("batch: a merged choice goes to the glossary", { skip: !enabled }, async () => {
     const { acceptGroup, candidateGroups, groupSnippets } = await import("@/server/batch/merge");
     const { PgGlossaryStore } = await import("@/server/glossary-store");
@@ -250,9 +286,9 @@ test("batch: translation with the glossary, a rejected chunk goes out again", { 
 
     const { spent } = await import("@/server/budget");
     const { usd } = await spent(db, eq(schema.usageRecord.novelId, novelId));
-    // 3 extractions + 4 translations at half the Haiku price: 900 uncached + 100 cached in, 400 out
+    // 3 extractions + 2 advice attempts + 4 translations at half the Haiku price: 900 uncached + 100 cached in, 400 out
     const one = (900 * 0.1 + 100 * 0.01 + 400 * 0.5) / 1_000_000 / 2;
-    assert.ok(Math.abs(usd - 7 * one) < 1e-9, `spent ${usd}`);
+    assert.ok(Math.abs(usd - 9 * one) < 1e-9, `spent ${usd}`);
 });
 
 test("batch: results being applied are not applied twice; left over at start, they fail", { skip: !enabled }, async () => {
